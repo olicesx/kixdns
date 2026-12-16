@@ -707,6 +707,45 @@ async fn forward_udp_smart_via(
     anyhow::bail!("all udp attempts failed and tcp fallback disabled")
 }
 
+/// Keep the primary alive after the delay. Both groups share one timeout.
+pub(super) async fn race_fallback(
+    primary: impl Future<Output = anyhow::Result<(Bytes, String)>>,
+    backup: impl Future<Output = anyhow::Result<(Bytes, String)>>,
+    delay: Duration,
+    budget: Duration,
+) -> anyhow::Result<(Bytes, String)> {
+    async fn valid(
+        request: impl Future<Output = anyhow::Result<(Bytes, String)>>,
+    ) -> anyhow::Result<(Bytes, String)> {
+        let answer = request.await?;
+        match crate::proto_utils::parse_response_quick(&answer.0).map(|q| q.rcode) {
+            None | Some(ResponseCode::ServFail | ResponseCode::Refused) => {
+                Err(UpstreamFailure::new(anyhow::anyhow!("unusable DNS response")).into())
+            }
+            _ => Ok(answer),
+        }
+    }
+    timeout(budget, async {
+        let primary = valid(primary);
+        tokio::pin!(primary);
+        match timeout(delay.min(budget), &mut primary).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) => valid(backup).await,
+            Err(_) => {
+                let backup = valid(backup);
+                tokio::pin!(backup);
+                tokio::select! {
+                    biased;
+                    result = &mut primary => if result.is_ok() { result } else { backup.await },
+                    result = &mut backup => if result.is_ok() { result } else { primary.await },
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| UpstreamFailure::new(e.into()))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

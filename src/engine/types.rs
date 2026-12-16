@@ -89,6 +89,7 @@ fn hash_global_settings_semantics(settings: &GlobalSettings, hasher: &mut impl H
     let GlobalSettings {
         min_ttl,
         bind_udp,
+        forward_policies,
         bind_tcp,
         bind_doh,
         doh_tls_cert,
@@ -135,6 +136,7 @@ fn hash_global_settings_semantics(settings: &GlobalSettings, hasher: &mut impl H
         geosite_data_paths,
         enable_tcp_fallback,
     } = settings;
+    forward_policies.hash(hasher);
 
     (
         min_ttl,

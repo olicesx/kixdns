@@ -603,6 +603,49 @@ pub(crate) async fn handle_forward_decision_logged(
         None => std::borrow::Cow::Borrowed(packet),
     };
     let packet = ecs_packet.as_ref();
+    let policy = state
+        .pipeline
+        .settings
+        .forward_policies
+        .get(pipeline_id)
+        .and_then(|rules| rules.get(rule_name));
+    let forward = |mode| async move {
+        let primary = crate::engine::upstream::forward_upstream(
+            engine,
+            packet,
+            upstream,
+            upstream_timeout,
+            mode,
+            pre_split_upstreams,
+            observed,
+        );
+        let (mut bytes, server) = if let Some(f) = policy.and_then(|p| p.fallback.as_ref()) {
+            let backup = crate::engine::upstream::forward_upstream(
+                engine,
+                packet,
+                &f.upstream,
+                upstream_timeout,
+                mode,
+                None,
+                observed,
+            );
+            crate::engine::upstream::race_fallback(
+                primary,
+                backup,
+                Duration::from_millis(f.delay_ms),
+                upstream_timeout,
+            )
+            .await?
+        } else {
+            primary.await?
+        };
+        if let Some(ttl) = policy.and_then(|p| p.response_ttl) {
+            let mut data = bytes::BytesMut::from(bytes.as_ref());
+            crate::proto_utils::set_all_ttls(&mut data, ttl);
+            bytes = data.freeze();
+        }
+        Ok::<_, anyhow::Error>((bytes, server))
+    };
 
     // Only the request that registered an entry hands it an answer. One that
     // forwards under another's entry (a request holding an entry of its own, a
@@ -612,7 +655,7 @@ pub(crate) async fn handle_forward_decision_logged(
     // 请求、领头请求离开后自己转发的等待者、不登记条目的后台刷新）把它留给条目的主人。
     let mut cleanup_guard = None;
 
-    let resp = if allow_reuse {
+    let resp = if allow_reuse && policy.is_none() {
         if let Some(ctx) = reused_response.take() {
             Ok((ctx.raw, ctx.upstream.to_string()))
         } else {
@@ -667,16 +710,7 @@ pub(crate) async fn handle_forward_decision_logged(
                     }
                 }
             }
-            crate::engine::upstream::forward_upstream(
-                engine,
-                packet,
-                upstream,
-                upstream_timeout,
-                transport,
-                pre_split_upstreams,
-                observed,
-            )
-            .await
+            forward(transport).await
         }
     } else {
         if !skip_cache {
@@ -722,16 +756,7 @@ pub(crate) async fn handle_forward_decision_logged(
                 }
             }
         }
-        crate::engine::upstream::forward_upstream(
-            engine,
-            packet,
-            upstream,
-            upstream_timeout,
-            transport,
-            pre_split_upstreams,
-            observed,
-        )
-        .await
+        forward(transport).await
     };
 
     match resp {
@@ -781,16 +806,7 @@ pub(crate) async fn handle_forward_decision_logged(
             let enable_tcp_fallback = state.pipeline.settings.enable_tcp_fallback;
             if truncated && transport == Some(Transport::Udp) && enable_tcp_fallback {
                 tracing::debug!(event = "tc_flag_retry", upstream = %upstream, "response truncated, retrying with tcp");
-                let (tcp_resp, tcp_upstream) = crate::engine::upstream::forward_upstream(
-                    engine,
-                    packet,
-                    upstream,
-                    upstream_timeout,
-                    Some(Transport::Tcp),
-                    pre_split_upstreams,
-                    observed,
-                )
-                .await?;
+                let (tcp_resp, tcp_upstream) = forward(Some(Transport::Tcp)).await?;
                 if let Some(guard) = cleanup_guard.as_mut() {
                     guard.defuse();
                     engine.notify_inflight_waiters(dedupe_hash, &tcp_resp).await;
@@ -894,7 +910,8 @@ pub(crate) async fn handle_forward_decision_logged(
             };
 
             if actions_to_run.is_empty() {
-                if effective_ttl > Duration::from_secs(0) {
+                if !policy.is_some_and(|p| p.bypass_cache) && effective_ttl > Duration::from_secs(0)
+                {
                     let cache_ttl = proto_utils::saturating_u64_to_u32(ttl_secs_cache);
                     let refresh_ttl = proto_utils::saturating_u64_to_u32(ttl_secs_refresh);
                     engine.insert_dns_cache_entry(

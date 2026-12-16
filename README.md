@@ -601,3 +601,19 @@ The main dependencies include tokio, hickory-proto, serde, moka, dashmap, reqwes
 ## License
 
 [GPL-3.0](LICENSE)
+
+### Per-rule forwarding policies
+
+Optional settings for a uniquely named terminal rule with one forward action and no response processing. The two keys identify the pipeline and rule. For example, inside settings:
+
+```json
+"forward_policies": {
+  "main": {
+    "dynamic": { "bypass_cache": true, "response_ttl": 5 },
+    "health": { "bypass_cache": true },
+    "local": { "fallback": { "delay_ms": 500, "upstream": "192.0.2.53:53" } }
+  }
+}
+```
+
+Bypass skips response cache insertion. Concurrent queries can still share an in-flight lookup. A fixed TTL requires bypass and rewrites all non-OPT records. The optional backup group (comma-separated addresses) starts on primary failure or after the delay. Both groups share the forwarding timeout. SERVFAIL and REFUSED are failures, NXDOMAIN is a valid answer. Only configure backups trusted to receive the same queries.
