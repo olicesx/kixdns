@@ -247,6 +247,7 @@ version is optional. settings, pipeline_select, and pipelines default to an empt
 |---|---:|---|
 | min_ttl | 0 | Minimum upstream/cache TTL in seconds. |
 | bind_udp | 0.0.0.0:5353 | UDP listen address. |
+| bind_udp_v6 | unset | Optional specific IPv6 UDP endpoint alongside IPv4 `bind_udp`. For example, use `0.0.0.0:5353` and `[fd00::6]:5353` to preserve the IPv6 reply source on a host with multiple addresses. The IPv6 address must exist at startup. Restart after listener changes. |
 | bind_tcp | 0.0.0.0:5353 | TCP listen address. |
 | bind_doh | null | Inbound DoH listen address; null disables it. |
 | doh_tls_cert | null | PEM certificate path; required with bind_doh. |
