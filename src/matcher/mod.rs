@@ -1986,6 +1986,7 @@ fn parse_dns_type(v: &str) -> anyhow::Result<RecordType> {
         "TXT" => RecordType::TXT,
         "NS" => RecordType::NS,
         "PTR" => RecordType::PTR,
+        "HTTPS" => RecordType::HTTPS,
         "SOA" => RecordType::SOA,
         "SRV" => RecordType::SRV,
         "OPT" => RecordType::OPT,

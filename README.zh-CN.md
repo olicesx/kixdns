@@ -312,7 +312,7 @@ pipeline_select 的每项包含 Pipeline id、可选的匹配器列表和可选�
 | geosite_not | value：GeoSite tag |
 | geoip_country | country_codes：字符串数组 |
 | geoip_private | expect：布尔值 |
-| qtype | value：A、AAAA、CNAME、MX、TXT、NS、PTR、SOA、SRV 或 OPT |
+| qtype | value：A、AAAA、CNAME、MX、TXT、NS、PTR、HTTPS、SOA、SRV 或 OPT |
 
 Pipeline selector 支持上表全部类型；请求规则支持除 listener_label 之外的全部类型。
 
