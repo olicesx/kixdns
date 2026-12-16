@@ -181,7 +181,7 @@ async fn run_dns_server(
             .unwrap_or(1)
     };
 
-    info!(bind_udp = %bind_addr, bind_tcp = %bind_tcp, udp_workers_count = udp_workers_final, "dns server started");
+    info!(bind_udp = %bind_addr, bind_udp_v6 = ?listeners.udp_v6, bind_tcp = %bind_tcp, udp_workers_count = udp_workers_final, "dns server started");
 
     let mut server_tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 
@@ -203,7 +203,7 @@ async fn run_dns_server(
         // IPv4 addresses 只创建 IPv4 socket
         let needs_ipv4 =
             bind_addr.is_ipv4() || (bind_addr.is_ipv6() && bind_addr.ip().is_unspecified());
-        let needs_ipv6 = bind_addr.is_ipv6();
+        let needs_ipv6 = bind_addr.is_ipv6() || listeners.udp_v6.is_some();
 
         if needs_ipv4 {
             let workers_per_family = if needs_ipv6 {
@@ -226,17 +226,17 @@ async fn run_dns_server(
                 udp_workers_final
             };
             spawn_ipv6_udp_workers(
-                bind_addr,
+                listeners.udp_v6.map(SocketAddr::V6).unwrap_or(bind_addr),
                 workers_per_family,
                 engine.clone(),
                 &mut server_tasks,
-            )?;
+            )
+            .await?;
         }
     }
 
     #[cfg(not(unix))]
-    {
-        // Non-Unix: create a single shared socket and spawn workers that share it / 非 Unix：创建单个共享套接字并生成共享它的工作线程
+    for bind_addr in std::iter::once(bind_addr).chain(listeners.udp_v6.map(SocketAddr::V6)) {
         // Use socket2 to set buffer sizes / 使用 socket2 设置缓冲区大小
         use socket2::{Domain, Protocol, Socket, Type};
         let domain = if bind_addr.is_ipv4() {
@@ -249,7 +249,11 @@ async fn run_dns_server(
 
         // ✅ Windows 上设置 IPV6_V6ONLY=0 以支持双栈，与 Linux 行为一致
         // ✅ On Windows, set IPV6_V6ONLY=0 for dual-stack support, consistent with Linux behavior
-        if domain == Domain::IPV6 {
+        if domain == Domain::IPV6 && listeners.udp_v6.is_some() {
+            socket
+                .set_only_v6(true)
+                .context("set IPv6-only UDP socket")?;
+        } else if domain == Domain::IPV6 {
             if let Err(e) = socket.set_only_v6(false) {
                 debug!(
                     "failed to set IPV6_V6ONLY=0: {}, IPv4 may not work on [::] bind",
@@ -448,7 +452,7 @@ fn spawn_ipv4_udp_workers(
 
 // 为 IPv6 地址创建并启动 UDP workers / Create and spawn UDP workers for IPv6 address
 #[cfg(unix)]
-fn spawn_ipv6_udp_workers(
+async fn spawn_ipv6_udp_workers(
     bind_addr: SocketAddr,
     worker_count: usize,
     engine: Engine,
@@ -469,10 +473,29 @@ fn spawn_ipv6_udp_workers(
 
     // ✅ Per-worker SO_REUSEPORT_LB sockets (same rationale as IPv4)
     // ✅ 每 worker 独立 SO_REUSEPORT_LB socket（同 IPv4）
+    // On a newly created interface the address can still be tentative during DAD.
+    // Bound the wait across workers, and never substitute a wildcard listener.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     for worker_id in 0..worker_count {
         let engine = engine.clone();
-        let std_socket = create_reuseport_udp_socket(ipv6_addr)
-            .with_context(|| format!("create ipv6 udp socket for worker {}", worker_id))?;
+        let std_socket = loop {
+            match create_reuseport_udp_socket(ipv6_addr) {
+                Ok(socket) => break socket,
+                Err(e)
+                    if !ipv6_addr.ip().is_unspecified()
+                        && e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                            io.kind() == std::io::ErrorKind::AddrNotAvailable
+                        })
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("create ipv6 udp socket for worker {worker_id}"));
+                }
+            }
+        };
         let socket = Arc::new(UdpSocket::from_std(std_socket)?);
         server_tasks.spawn(async move {
             run_udp_worker(worker_id, socket, engine)

@@ -89,6 +89,7 @@ fn hash_global_settings_semantics(settings: &GlobalSettings, hasher: &mut impl H
     let GlobalSettings {
         min_ttl,
         bind_udp,
+        bind_udp_v6,
         bind_tcp,
         bind_doh,
         doh_tls_cert,
@@ -139,6 +140,7 @@ fn hash_global_settings_semantics(settings: &GlobalSettings, hasher: &mut impl H
     (
         min_ttl,
         bind_udp,
+        bind_udp_v6,
         bind_tcp,
         bind_doh,
         doh_tls_cert,

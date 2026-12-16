@@ -82,6 +82,9 @@ pub struct GlobalSettings {
     /// UDP监听地址，缺省0.0.0.0:5353，避免1024以下端口权限问题。 / UDP listen address, defaults to 0.0.0.0:5353, avoiding port permission issues below 1024
     #[serde(default = "default_bind_udp")]
     pub bind_udp: String,
+    /// Additional explicit IPv6 UDP endpoint alongside an IPv4 bind_udp.
+    #[serde(default)]
+    pub bind_udp_v6: Option<std::net::SocketAddrV6>,
     /// TCP监听地址，缺省0.0.0.0:5353。 / TCP listen address, defaults to 0.0.0.0:5353
     #[serde(default = "default_bind_tcp")]
     pub bind_tcp: String,
@@ -254,6 +257,7 @@ impl Default for GlobalSettings {
         Self {
             min_ttl: default_min_ttl(),
             bind_udp: default_bind_udp(),
+            bind_udp_v6: None,
             bind_tcp: default_bind_tcp(),
             bind_doh: None,
             doh_tls_cert: None,
@@ -751,6 +755,7 @@ impl Rule {
 pub struct ListenerConfig {
     /// UDP listener address (`bind_udp`).
     pub udp: SocketAddr,
+    pub udp_v6: Option<std::net::SocketAddrV6>,
     /// TCP listener address (`bind_tcp`).
     pub tcp: SocketAddr,
     /// DoH listener, present when `bind_doh` is set.
@@ -800,7 +805,18 @@ impl GlobalSettings {
             }
             None => None,
         };
-        Ok(ListenerConfig { udp, tcp, doh })
+        if let Some(v6) = self.bind_udp_v6 {
+            anyhow::ensure!(
+                udp.is_ipv4() && !v6.ip().is_unspecified() && v6.ip().to_ipv4_mapped().is_none(),
+                "bind_udp_v6 requires IPv4 bind_udp and a specific IPv6 address"
+            );
+        }
+        Ok(ListenerConfig {
+            udp,
+            udp_v6: self.bind_udp_v6,
+            tcp,
+            doh,
+        })
     }
 
     /// 预分割默认 upstream 字符串以优化性能（在配置加载时调用）/ Pre-split default upstream string for performance (call during config loading)
