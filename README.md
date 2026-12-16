@@ -318,7 +318,7 @@ The same structure is used for response_matchers, response_matcher_operator, res
 | geosite_not | value: GeoSite tag |
 | geoip_country | country_codes: string array |
 | geoip_private | expect: boolean |
-| qtype | value: A, AAAA, CNAME, MX, TXT, NS, PTR, SOA, SRV, or OPT |
+| qtype | value: A, AAAA, CNAME, MX, TXT, NS, PTR, HTTPS, SOA, SRV, or OPT |
 
 Pipeline selectors support all of the rows above. Request rules support all rows except listener_label.
 
