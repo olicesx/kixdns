@@ -102,12 +102,66 @@ impl GeoSiteEntry {
     }
 }
 
+// Keep the original rule order for inspection. Build indexes on every tag replacement.
+#[derive(Default)]
+struct IndexedTag {
+    rules: Vec<DomainMatcher>,
+    exact: FxHashSet<String>,
+    suffix: FxHashSet<String>,
+    remaining: Vec<usize>,
+}
+
+impl From<Vec<DomainMatcher>> for IndexedTag {
+    fn from(rules: Vec<DomainMatcher>) -> Self {
+        let mut tag = Self {
+            rules,
+            ..Self::default()
+        };
+        for (i, rule) in tag.rules.iter().enumerate() {
+            match rule {
+                DomainMatcher::Full(name) => {
+                    tag.exact.insert(name.to_ascii_lowercase());
+                }
+                DomainMatcher::Suffix(name) if !name.starts_with("..") => {
+                    if !name.trim_start_matches('.').is_empty() {
+                        tag.suffix
+                            .insert(name.trim_start_matches('.').to_ascii_lowercase());
+                    }
+                }
+                _ => tag.remaining.push(i),
+            }
+        }
+        tag
+    }
+}
+
+impl IndexedTag {
+    fn matches(&self, domain: &str) -> bool {
+        let lower = domain.to_ascii_lowercase();
+        if self.exact.contains(&lower) {
+            return true;
+        }
+        let mut part = lower.as_str();
+        loop {
+            if self.suffix.contains(part) {
+                return true;
+            }
+            let Some((_, rest)) = part.split_once('.') else {
+                break;
+            };
+            part = rest;
+        }
+        self.remaining
+            .iter()
+            .any(|&i| self.rules[i].matches(domain))
+    }
+}
+
 /// GeoSite 数据库管理器 / GeoSite database manager
 /// 使用 FxHashMap 实现高性能查找（由外层 RwLock 保护线程安全）/ Uses FxHashMap for high-performance lookup (thread-safety protected by outer RwLock)
 pub struct GeoSiteManager {
     // Tag -> Domain matchers
-    database: FxHashMap<String, Vec<DomainMatcher>>,
-    // Suffix index for O(1) lookup
+    database: FxHashMap<String, IndexedTag>,
     // Query cache: hash(tag, domain) -> bool (零分配优化 / zero-allocation optimization)
     cache: MokaCache<u64, bool>,
     // 每个数据文件贡献的 tag，重载时据此只替换该文件的条目
@@ -140,7 +194,7 @@ impl GeoSiteManager {
     fn rebuild_cache(&mut self) {
         // 根据实际加载的域名数量设置缓存大小
         // 统计所有标签的域名总数
-        let total_domains: usize = self.database.values().map(|matchers| matchers.len()).sum();
+        let total_domains: usize = self.database.values().map(|tag| tag.rules.len()).sum();
 
         // 缓存大小为域名总数的 2 倍，最小 10000，最大 1000000
         let cache_capacity = (total_domains * 2).clamp(10_000, 1_000_000) as u64;
@@ -159,7 +213,8 @@ impl GeoSiteManager {
     pub fn add_entry(&mut self, entry: GeoSiteEntry) {
         // 在添加时自动标准化 / Auto-normalize on add
         let normalized = entry.normalized();
-        self.database.insert(normalized.tag, normalized.matchers);
+        self.database
+            .insert(normalized.tag, normalized.matchers.into());
     }
 
     /// 检查域名是否匹配指定的 GeoSite 标签 / Check if domain matches specified GeoSite tag
@@ -195,21 +250,9 @@ impl GeoSiteManager {
         // 不区分大小写：将 tag 转换为小写再查找 / Case insensitive: convert tag to lowercase before lookup
         let tag_lower = tag.to_ascii_lowercase();
 
-        if let Some(matchers) = self.database.get(&tag_lower) {
-            for matcher in matchers {
-                if self.matcher_matches(matcher, domain) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// 检查单个域名匹配器：和 [`DomainMatcher::matches`] 是同一套比较
-    /// Check a single domain matcher, with the same comparison as [`DomainMatcher::matches`]
-    #[inline]
-    fn matcher_matches(&self, matcher: &DomainMatcher, domain: &str) -> bool {
-        matcher.matches(domain)
+        self.database
+            .get(&tag_lower)
+            .is_some_and(|tag| tag.matches(domain))
     }
 
     /// 获取已加载的标签列表 / Get list of loaded tags
@@ -227,7 +270,7 @@ impl GeoSiteManager {
     /// 获取标签的所有域名匹配器（仅用于调试）/ Get all domain matchers for a tag (debug only)
     #[inline]
     pub fn get_tag_matchers(&self, tag: &str) -> Option<Vec<DomainMatcher>> {
-        self.database.get(tag).cloned()
+        self.database.get(tag).map(|entry| entry.rules.clone())
     }
 }
 
@@ -611,7 +654,7 @@ impl GeoSiteManager {
 
         let mut tags = Vec::with_capacity(parsed.len());
         for (tag, matchers) in parsed {
-            self.database.insert(tag.clone(), matchers);
+            self.database.insert(tag.clone(), matchers.into());
             tags.push(tag);
         }
 
@@ -678,7 +721,7 @@ impl GeoSiteManager {
                 let mut taken = 0usize;
                 for (tag, matchers) in parsed {
                     if wanted.contains(&tag) {
-                        self.database.insert(tag, matchers);
+                        self.database.insert(tag, matchers.into());
                         taken += 1;
                     }
                 }
