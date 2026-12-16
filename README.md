@@ -178,6 +178,7 @@ Inbound listener behavior:
 - Only standard single-question QUERY messages are processed. Malformed packets, non-QUERY opcodes, and DNS response packets are silently dropped.
 - A listener processing error, an overall request timeout, or an exhausted flow-control permit returns SERVFAIL to the client for a valid query.
 - UDP responses larger than the client's advertised size (the EDNS payload size, or 512 bytes without EDNS) are truncated at record boundaries with the TC bit set, so the client can retry over TCP.
+- Transient accept failures are retried with bounded backoff; a fatal listener or UDP worker error exits the process so the service manager can restart it.
 
 Inbound DoH is disabled unless settings.bind_doh is set. When it is set, settings.doh_tls_cert and settings.doh_tls_key are required and must point to PEM files. The path defaults to /dns-query and can be changed with settings.doh_path.
 
@@ -186,6 +187,7 @@ The inbound DoH handler:
 - accepts POST requests at the configured path and reads a DNS wire message body;
 - accepts GET requests at the configured path with a dns base64url-without-padding query parameter;
 - rejects DNS bodies larger than 64 KiB;
+- requires every TLS handshake to complete within 10 seconds;
 - returns application/dns-message for a successful DNS response.
 
 DoT and DoQ are implemented as outbound transports. There are no inbound DoT or DoQ listeners.
@@ -266,7 +268,7 @@ version is optional. settings, pipeline_select, and pipelines default to an empt
 | doq_keepalive_interval_ms | 15000 | DoQ keepalive interval; 0 disables keepalive. |
 | doq_enable_0rtt | true | Global DoQ 0-RTT setting. |
 | enable_tcp_fallback | true | Retry UDP failure or truncation with TCP. |
-| flow_control_enabled | false | Enable adaptive permit-based flow control. |
+| flow_control_enabled | true | Enable adaptive permit-based flow control. When false, the in-flight permit limit is removed. |
 | flow_control_initial_permits | 500 | Initial permits when flow control is enabled. |
 | flow_control_min_permits | 100 | Minimum permits when flow control is enabled. |
 | flow_control_max_permits | 800 | Maximum permits when flow control is enabled. |
@@ -286,6 +288,8 @@ version is optional. settings, pipeline_select, and pipelines default to an empt
 | geoip_db_path | null | MaxMind MMDB path. |
 | geoip_dat_path | null | V2Ray GeoIP data path: either a protobuf `.dat` file or the compatible JSON format described below. |
 | geosite_data_paths | [] | V2Ray GeoSite .dat or JSON paths; multiple files are accepted. |
+
+Flow control is enabled by default and applies to forwarded work accepted over UDP, TCP, and DoH; an exhausted permit returns SERVFAIL for a valid query. Setting flow_control_enabled to false removes the in-flight limit. A timeout only bounds how long one request waits; it does not bound how many accumulate, so a slow upstream under sustained load can then consume memory without bound.
 
 The following fields are deserialized by the current config type but are not read by the running engine: geoip_auto_convert and geoip_filter_countries. Use convert-geo-ip with --filter for conversion-time filtering. The top-level background_refresh_rule is also currently ignored by runtime configuration compilation.
 

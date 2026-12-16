@@ -25,13 +25,15 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 use tracing::{error, info, warn};
 
 use crate::engine::{Engine, FastPathResponse, PreParsedData, engine_helpers};
 use crate::observe::ClientTransport;
 use crate::proto_utils;
+use crate::socket_utils::accept_with_retry;
 use crate::watcher;
 
 const MAX_DNS_MESSAGE: usize = 64 * 1024;
@@ -47,6 +49,12 @@ const MAX_DNS_MESSAGE: usize = 64 * 1024;
 /// request head while keeping half-sent requests from pinning a task and a
 /// file descriptor indefinitely.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TLS handshake deadline for a newly accepted connection. A client that connects
+/// and never sends a ClientHello must not pin a task and a file descriptor forever.
+/// 新接入连接的 TLS 握手时限。只建立 TCP 而不发 ClientHello 的客户端，不能无限期
+/// 占用一个任务和一个文件描述符。
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// TLS acceptor shared between the accept loop and the certificate watcher:
 /// wait-free snapshot per connection, swapped wholesale on reload — the same
@@ -85,14 +93,14 @@ pub async fn run_doh_with_listener(
     spawn_cert_watcher(cert_path, key_path, Arc::clone(&acceptor));
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept_with_retry(&listener).await?;
         // Snapshot the current acceptor for this connection; in-flight
         // connections keep serving with the certificate they were established with.
         let acceptor = acceptor.load_full();
         let engine = engine.clone();
         let doh_path = doh_path.clone();
         tokio::spawn(async move {
-            match acceptor.accept(stream).await {
+            match accept_tls_stream(&acceptor, stream, TLS_HANDSHAKE_TIMEOUT).await {
                 Ok(tls_stream) => {
                     // hyper 1.x 需要 TokioIo 适配器包装 IO
                     let io = hyper_util::rt::TokioIo::new(tls_stream);
@@ -230,48 +238,60 @@ async fn process_dns_wire(packet: &[u8], peer: SocketAddr, engine: &Engine) -> B
             pipeline_id,
             ecs_key,
         })) => {
-            match tokio::time::timeout(
-                timeout_dur,
-                engine.handle_packet_internal_with_pre_parsed(
-                    packet,
-                    peer,
-                    false,
-                    PreParsedData::new(
-                        qname,
-                        qtype,
-                        qclass,
-                        tx_id,
-                        edns_present,
-                        pipeline_id,
-                        ecs_key,
+            // permit 只在等待上游期间持有；耗尽时按 DoH 语义返回 SERVFAIL。
+            // The permit covers only the upstream wait; exhaustion returns SERVFAIL.
+            if let Some(_permit) = engine.permit_manager.try_acquire() {
+                match tokio::time::timeout(
+                    timeout_dur,
+                    engine.handle_packet_internal_with_pre_parsed(
+                        packet,
+                        peer,
+                        false,
+                        PreParsedData::new(
+                            qname,
+                            qtype,
+                            qclass,
+                            tx_id,
+                            edns_present,
+                            pipeline_id,
+                            ecs_key,
+                        ),
                     ),
-                ),
-            )
-            .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    warn!(error = %e, "DoH request processing error");
-                    empty_dns_response(packet)
+                )
+                .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "DoH request processing error");
+                        empty_dns_response(packet)
+                    }
+                    Err(_) => {
+                        warn!(timeout_ms, "DoH request timeout");
+                        empty_dns_response(packet)
+                    }
                 }
-                Err(_) => {
-                    warn!(timeout_ms, "DoH request timeout");
-                    empty_dns_response(packet)
-                }
+            } else {
+                empty_dns_response(packet)
             }
         }
         Ok(None) => {
             // 快速解析失败，回退到完整处理 / Fast parse failed, fallback to full processing
-            match tokio::time::timeout(timeout_dur, engine.handle_packet(packet, peer)).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    warn!(error = %e, "DoH full parse error");
-                    empty_dns_response(packet)
+            // 完整处理同样只在异步上游等待期间持有 permit。
+            // The full-parse path holds the permit only across its upstream wait.
+            if let Some(_permit) = engine.permit_manager.try_acquire() {
+                match tokio::time::timeout(timeout_dur, engine.handle_packet(packet, peer)).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "DoH full parse error");
+                        empty_dns_response(packet)
+                    }
+                    Err(_) => {
+                        warn!(timeout_ms, "DoH request timeout (full)");
+                        empty_dns_response(packet)
+                    }
                 }
-                Err(_) => {
-                    warn!(timeout_ms, "DoH request timeout (full)");
-                    empty_dns_response(packet)
-                }
+            } else {
+                empty_dns_response(packet)
             }
         }
         Err(_) => empty_dns_response(packet),
@@ -302,6 +322,22 @@ fn build_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<TlsAcce
         .with_single_cert(certs, key)
         .with_context(|| format!("build TLS server config (cert: {cert_path}, key: {key_path})"))?;
     Ok(TlsAcceptor::from(Arc::new(tls_config)))
+}
+
+/// Complete a TLS handshake within `timeout`, mapping expiry to `TimedOut`.
+/// 在 `timeout` 内完成 TLS 握手；超时映射为 `TimedOut`。
+async fn accept_tls_stream(
+    acceptor: &TlsAcceptor,
+    stream: TcpStream,
+    timeout: Duration,
+) -> std::io::Result<TlsStream<TcpStream>> {
+    match tokio::time::timeout(timeout, acceptor.accept(stream)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "DoH TLS handshake timed out",
+        )),
+    }
 }
 
 /// 监听证书/私钥文件变更并热更新 TLS acceptor（阻塞线程，与 config watcher 生命周期一致）
@@ -507,6 +543,34 @@ mod tests {
         msg.to_vec().unwrap()
     }
 
+    fn make_forwarding_engine(upstream: &str, timeout_ms: u64) -> Engine {
+        use crate::config::PipelineConfig;
+        use crate::matcher::RuntimePipelineConfig;
+
+        let raw = serde_json::json!({
+            "settings": {
+                "default_upstream": upstream,
+                "upstream_timeout_ms": timeout_ms,
+                "request_timeout_ms": timeout_ms
+            },
+            "pipelines": [{
+                "id": "p",
+                "rules": [{
+                    "name": "forward",
+                    "matchers": [{ "type": "any" }],
+                    "actions": [{
+                        "type": "forward",
+                        "upstream": upstream,
+                        "transport": "doh"
+                    }]
+                }]
+            }]
+        });
+        let cfg: PipelineConfig = serde_json::from_value(raw).expect("parse forwarding config");
+        let runtime = RuntimePipelineConfig::from_config(cfg).expect("build runtime");
+        Engine::new(runtime, "test".to_string()).expect("initialize forwarding engine")
+    }
+
     #[tokio::test]
     async fn test_process_dns_wire_static_nxdomain() {
         let engine = make_static_engine("NXDOMAIN");
@@ -557,6 +621,30 @@ mod tests {
         assert_eq!(resp[3] & 0x0F, 0x02, "RCODE should be SERVFAIL (2)");
     }
 
+    #[tokio::test]
+    async fn test_process_dns_wire_permit_exhaustion_never_waits_for_upstream() {
+        // Keep a listener alive but never accept or answer: without an admission
+        // gate the DoH request would wait for the upstream timeout below.
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("https://{}/dns-query", blackhole.local_addr().unwrap());
+        let engine = make_forwarding_engine(&upstream, 2_000);
+        engine.permit_manager.set_max_permits(0);
+
+        let query = make_dns_query_a("permit.example.com", 0x2233);
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let resp = tokio::time::timeout(
+            Duration::from_millis(500),
+            process_dns_wire(&query, peer, &engine),
+        )
+        .await
+        .expect("permit exhaustion must not wait for the upstream");
+
+        let message = Message::from_bytes(&resp).unwrap();
+        assert_eq!(message.metadata.id, 0x2233);
+        assert_eq!(message.metadata.response_code, ResponseCode::ServFail);
+        assert_eq!(message.queries.len(), 1);
+    }
+
     // ---- MAX_DNS_MESSAGE size guard ----
 
     #[test]
@@ -600,5 +688,33 @@ mod tests {
             build_tls_acceptor(cert_path.to_str().unwrap(), key_path.to_str().unwrap()).is_ok(),
             "valid cert/key pair must build an acceptor"
         );
+    }
+
+    #[tokio::test]
+    async fn test_tls_handshake_times_out_for_silent_client() {
+        use rcgen::{CertificateParams, KeyPair};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let params = CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        let key_pair = KeyPair::generate().expect("generate key pair");
+        let cert = params.self_signed(&key_pair).expect("self-signed cert");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, cert.pem()).expect("write cert pem");
+        std::fs::write(&key_path, key_pair.serialize_pem()).expect("write key pem");
+        let acceptor =
+            build_tls_acceptor(cert_path.to_str().unwrap(), key_path.to_str().unwrap()).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server_stream, _) = listener.accept().await.unwrap();
+
+        let err = match accept_tls_stream(&acceptor, server_stream, Duration::from_millis(50)).await
+        {
+            Ok(_) => panic!("a silent client must not complete the TLS handshake"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

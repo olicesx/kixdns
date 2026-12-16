@@ -254,7 +254,7 @@
                                     <input class="form-check-input" type="checkbox" v-model="config.settings.flow_control_enabled">
                                     <label class="form-check-label">启用自适应流控</label>
                                 </div>
-                                <div class="form-text small">推荐禁用以获得更好的性能和更简单的行为（rustdns风格）。禁用后不限制并发，依赖 tokio runtime 调度和超时保护。</div>
+                                <div class="form-text small">默认启用。禁用后不限制并发（rustdns 风格），依赖 tokio runtime 调度和超时保护；单请求超时不约束并发数量，上游持续变慢时可能耗尽内存，仅在明确接受该风险时关闭。</div>
                             </div>
                             <div class="col-md-6" v-show="config.settings.flow_control_enabled">
                                 <label class="form-label">初始许可数 (Initial Permits)</label>
@@ -921,7 +921,7 @@
                         serve_stale_expire_ttl: 86400,
                         serve_stale_ttl_reset: true,
                         serve_stale_client_timeout_ms: 0,
-                        flow_control_enabled: false,
+                        flow_control_enabled: true,
                         flow_control_initial_permits: 500,
                         flow_control_min_permits: 100,
                         flow_control_max_permits: 800,

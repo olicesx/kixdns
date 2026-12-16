@@ -406,25 +406,6 @@ async fn test_doh_wrong_method_returns_404() {
 }
 
 #[tokio::test]
-async fn test_doh_post_too_large() {
-    let server = start_doh(make_nxdomain_engine()).await;
-    let client = make_https_client();
-
-    // 70 KiB body, well over the 64 KiB limit
-    let oversized = vec![0xAAu8; 70 * 1024];
-
-    let resp = client
-        .post(doh_url(server.port))
-        .header("content-type", "application/dns-message")
-        .body(oversized)
-        .send()
-        .await
-        .expect("POST request");
-
-    assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
-}
-
-#[tokio::test]
 async fn test_doh_post_short_body() {
     let server = start_doh(make_nxdomain_engine()).await;
     let client = make_https_client();
@@ -447,6 +428,11 @@ async fn test_doh_post_short_body() {
 // ============================================================================
 // POST body limit tests: reject before buffering (RFC 8484 §4.1 message size)
 // ============================================================================
+
+// The server rejects an oversized declared Content-Length from the head and does
+// not drain the rest of the body. A client that finishes writing before reading
+// can observe that early close as a write error, so the rejection is exercised
+// with a raw TLS client rather than a fully buffered high-level one.
 
 /// A declared Content-Length over the limit is refused from the headers alone:
 /// the 413 arrives while the client has sent only a fraction of the body.

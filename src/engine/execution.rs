@@ -4026,6 +4026,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn flow_control_disabled_keeps_the_permit_manager_unlimited() {
+        let engine = Engine::new(
+            RuntimePipelineConfig {
+                settings: GlobalSettings {
+                    default_upstream: TEST_UPSTREAM.to_string(),
+                    flow_control_enabled: false,
+                    ..Default::default()
+                },
+                pipeline_select: Vec::new(),
+                pipelines: Vec::new(),
+                pipeline_id_index: FxHashMap::default(),
+            },
+            "lbl".to_string(),
+        )
+        .expect("initialize engine");
+
+        assert_eq!(
+            engine.permit_manager.max_permits(),
+            usize::MAX,
+            "explicitly disabling flow control must preserve the unbounded mode"
+        );
+        assert!(
+            engine.flow_control_state.is_none(),
+            "unlimited mode must not run adaptive adjustment"
+        );
+    }
+
     /// 等待上限必须是本次请求的剩余预算，两头都要卡住：等过头会让过期应答被
     /// 外层请求超时砍掉，客户端拿到 SERVFAIL；而按单次上游超时截断又太狠，
     /// 后台刷新没有外层包裹，UDP 链最坏约 2.33 倍上游超时，按 1 倍砍会把本来

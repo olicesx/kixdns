@@ -155,7 +155,7 @@ impl PermitManager {
                         active = active,
                         max = max,
                         dropped_total = dropped + 1,
-                        "UDP permit pool exhausted, requests are being dropped"
+                        "permit pool exhausted, requests are being rejected"
                     );
 
                     // Trigger recovery check if pool is exhausted / 如果pool耗尽，触发恢复检查
