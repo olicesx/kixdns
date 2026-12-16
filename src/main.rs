@@ -230,7 +230,8 @@ async fn run_dns_server(
                 workers_per_family,
                 engine.clone(),
                 &mut server_tasks,
-            )?;
+            )
+            .await?;
         }
     }
 
@@ -451,7 +452,7 @@ fn spawn_ipv4_udp_workers(
 
 // 为 IPv6 地址创建并启动 UDP workers / Create and spawn UDP workers for IPv6 address
 #[cfg(unix)]
-fn spawn_ipv6_udp_workers(
+async fn spawn_ipv6_udp_workers(
     bind_addr: SocketAddr,
     worker_count: usize,
     engine: Engine,
@@ -472,10 +473,29 @@ fn spawn_ipv6_udp_workers(
 
     // ✅ Per-worker SO_REUSEPORT_LB sockets (same rationale as IPv4)
     // ✅ 每 worker 独立 SO_REUSEPORT_LB socket（同 IPv4）
+    // On a newly created interface the address can still be tentative during DAD.
+    // Bound the wait across workers, and never substitute a wildcard listener.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     for worker_id in 0..worker_count {
         let engine = engine.clone();
-        let std_socket = create_reuseport_udp_socket(ipv6_addr)
-            .with_context(|| format!("create ipv6 udp socket for worker {}", worker_id))?;
+        let std_socket = loop {
+            match create_reuseport_udp_socket(ipv6_addr) {
+                Ok(socket) => break socket,
+                Err(e)
+                    if !ipv6_addr.ip().is_unspecified()
+                        && e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                            io.kind() == std::io::ErrorKind::AddrNotAvailable
+                        })
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("create ipv6 udp socket for worker {worker_id}"));
+                }
+            }
+        };
         let socket = Arc::new(UdpSocket::from_std(std_socket)?);
         server_tasks.spawn(async move {
             run_udp_worker(worker_id, socket, engine)
