@@ -165,11 +165,16 @@ pub struct GlobalSettings {
     /// 是否启用 DoQ 0-RTT（默认 true）。 / Enable DoQ 0-RTT (default true)
     #[serde(default = "default_doq_enable_0rtt")]
     pub doq_enable_0rtt: bool,
-    /// 是否启用自适应流控（默认false，推荐禁用以获得更好的性能和更简单的行为）
-    /// Enable adaptive flow control (default false, recommended disabled for better performance and simpler behavior)
+    /// 是否启用自适应流控（默认 true）。
+    /// Enable adaptive flow control (default true).
     ///
-    /// 禁用后采用rustdns风格：不限制并发，依赖tokio runtime调度和超时保护
-    /// When disabled, use rustdns style: no concurrency limit, rely on tokio runtime scheduling and timeout protection
+    /// 禁用后采用 rustdns 风格：不限制并发。单请求超时只约束等待时间，不约束
+    /// 并发数量；上游慢于到达率时，异步任务会无上限增长并可能耗尽内存。
+    /// 只有明确接受该风险时才应显式关闭。
+    /// When disabled, use rustdns style: no concurrency limit. A per-request
+    /// timeout bounds waiting time, not the number of in-flight requests; if the
+    /// upstream is slower than the arrival rate, asynchronous tasks grow without
+    /// bound and can exhaust memory. Disable it only when that risk is explicit.
     #[serde(default = "default_flow_control_enabled")]
     pub flow_control_enabled: bool,
     /// 自适应流控初始 permits 数量（仅在flow_control_enabled=true时有效） / Initial permits for adaptive flow control (only effective when flow_control_enabled=true)
@@ -1050,7 +1055,7 @@ fn default_doq_enable_0rtt() -> bool {
 }
 
 fn default_flow_control_enabled() -> bool {
-    false // 默认禁用，采用rustdns风格 / Default disabled, use rustdns style
+    true // 默认启用，防止无上限的异步转发积压 / Default on to keep forwarded work bounded
 }
 
 fn default_flow_control_initial_permits() -> usize {
@@ -1295,6 +1300,22 @@ mod tests {
             panic!("unexpected response matcher variant");
         };
         assert_eq!(country_codes, ["CN", "cloudflare"]);
+    }
+
+    #[test]
+    fn flow_control_is_enabled_by_default() {
+        let cfg = super::parse_config(r#"{ "settings": {} }"#).expect("parse defaults");
+        assert!(
+            cfg.settings.flow_control_enabled,
+            "flow control must be on unless explicitly disabled"
+        );
+    }
+
+    #[test]
+    fn flow_control_can_be_explicitly_disabled() {
+        let cfg = super::parse_config(r#"{ "settings": { "flow_control_enabled": false } }"#)
+            .expect("parse explicit false");
+        assert!(!cfg.settings.flow_control_enabled);
     }
 }
 

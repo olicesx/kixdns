@@ -172,6 +172,7 @@ UDP 和 TCP 监听器分别由 settings.bind_udp 和 settings.bind_tcp 创建。
 - 只处理标准单 question 的 QUERY 消息。畸形包、非 QUERY opcode 和 DNS 响应包会被静默丢弃。
 - 监听器处理错误、整体请求超时或流控 permit 耗尽时，对合法查询返回 SERVFAIL。
 - 大于客户端声明大小（EDNS 载荷大小；无 EDNS 时为 512 字节）的 UDP 响应会在记录边界截断并置 TC 位，客户端可据此改用 TCP 重试。
+- accept 的瞬时错误会按有界退避重试；监听器或 UDP worker 的致命错误会使进程退出，交由服务管理器重启。
 
 只有设置 settings.bind_doh 后才会启用入站 DoH。启用时必须同时设置 settings.doh_tls_cert 和 settings.doh_tls_key，且路径指向 PEM 文件。路径默认为 /dns-query，可通过 settings.doh_path 修改。
 
@@ -180,6 +181,7 @@ UDP 和 TCP 监听器分别由 settings.bind_udp 和 settings.bind_tcp 创建。
 - 接收配置路径上的 POST 请求，并读取 DNS wire message 请求体；
 - 接收配置路径上的 GET 请求，并读取 dns 查询参数中的无填充 base64url 数据；
 - 拒绝大于 64 KiB 的 DNS 请求体；
+- 每次 TLS 握手必须在 10 秒内完成；
 - 成功处理后返回 application/dns-message。
 
 DoT 和 DoQ 只作为出站传输实现，代码没有入站 DoT/DoQ 监听器。
@@ -260,7 +262,7 @@ version 可省略。settings、pipeline_select 和 pipelines 省略时分别使�
 | doq_keepalive_interval_ms | 15000 | DoQ keepalive 间隔；0 禁用。 |
 | doq_enable_0rtt | true | 全局 DoQ 0-RTT 设置。 |
 | enable_tcp_fallback | true | UDP 失败或截断时用 TCP 重试。 |
-| flow_control_enabled | false | 启用基于 permits 的自适应流控。 |
+| flow_control_enabled | true | 启用基于 permits 的自适应流控；设为 false 会移除并发上限。 |
 | flow_control_initial_permits | 500 | 启用流控时的初始 permits。 |
 | flow_control_min_permits | 100 | 启用流控时的最小 permits。 |
 | flow_control_max_permits | 800 | 启用流控时的最大 permits。 |
@@ -280,6 +282,8 @@ version 可省略。settings、pipeline_select 和 pipelines 省略时分别使�
 | geoip_db_path | null | MaxMind MMDB 路径。 |
 | geoip_dat_path | null | V2Ray GeoIP 数据文件路径：可以是 protobuf `.dat`，也可以是下文说明的兼容 JSON。 |
 | geosite_data_paths | [] | V2Ray GeoSite .dat 或 JSON 路径列表；支持多个文件。 |
+
+流控默认启用，覆盖 UDP、TCP 和 DoH 入站的转发工作；合法查询在 permit 耗尽时返回 SERVFAIL。显式把 flow_control_enabled 设为 false 会移除并发上限。超时只约束单个请求的等待时长，不约束等待中的请求数量；上游慢于到达率时，持续负载可能使内存无上限增长。
 
 当前配置类型会反序列化 geoip_auto_convert 和 geoip_filter_countries，但运行引擎没有读取它们，因此它们不会改变运行行为。转换时的国家过滤请使用 convert-geo-ip 的 --filter。顶层 background_refresh_rule 也会被读取，但当前运行时配置编译会忽略它。
 

@@ -7,6 +7,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -182,7 +183,7 @@ async fn run_dns_server(
 
     info!(bind_udp = %bind_addr, bind_tcp = %bind_tcp, udp_workers_count = udp_workers_final, "dns server started");
 
-    let mut all_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut server_tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 
     #[cfg(unix)]
     {
@@ -214,7 +215,7 @@ async fn run_dns_server(
                 bind_addr,
                 workers_per_family,
                 engine.clone(),
-                &mut all_handles,
+                &mut server_tasks,
             )?;
         }
 
@@ -228,7 +229,7 @@ async fn run_dns_server(
                 bind_addr,
                 workers_per_family,
                 engine.clone(),
-                &mut all_handles,
+                &mut server_tasks,
             )?;
         }
     }
@@ -286,12 +287,11 @@ async fn run_dns_server(
         for worker_id in 0..udp_workers_final {
             let engine = engine.clone();
             let socket = Arc::clone(&udp_socket);
-            let handle = tokio::spawn(async move {
-                if let Err(err) = run_udp_worker(worker_id, socket, engine).await {
-                    error!(worker_id, error = %err, "udp worker exited");
-                }
+            server_tasks.spawn(async move {
+                run_udp_worker(worker_id, socket, engine)
+                    .await
+                    .with_context(|| format!("UDP worker {worker_id} failed"))
             });
-            all_handles.push(handle);
         }
     }
 
@@ -313,12 +313,11 @@ async fn run_dns_server(
         // 纯 IPv4 绑定，不受 bindv6only 影响 / Pure IPv4 bind, unaffected by bindv6only
         let listener = TcpListener::bind(addr).await.context("bind ipv4 tcp")?;
         let engine = engine.clone();
-        let h = tokio::spawn(async move {
-            if let Err(err) = run_tcp(listener, engine).await {
-                error!(error = %err, "ipv4 tcp server exited");
-            }
+        server_tasks.spawn(async move {
+            run_tcp(listener, engine)
+                .await
+                .with_context(|| format!("IPv4 TCP server on {addr} failed"))
         });
-        all_handles.push(h);
     }
 
     // --- 启动 IPv6 TCP 监听 / Start IPv6 TCP listener ---
@@ -341,30 +340,43 @@ async fn run_dns_server(
 
         let listener = TcpListener::from_std(socket.into())?;
         let engine = engine.clone();
-        let h = tokio::spawn(async move {
-            if let Err(err) = run_tcp(listener, engine).await {
-                error!(error = %err, "ipv6 tcp server exited");
-            }
+        server_tasks.spawn(async move {
+            run_tcp(listener, engine)
+                .await
+                .with_context(|| format!("IPv6 TCP server on {bind_tcp} failed"))
         });
-        all_handles.push(h);
     }
 
     // DoH listener — 仅在配置了 bind_doh 时启动 / DoH listener — only if bind_doh is configured
     if let Some((doh_addr, cert_path, key_path, doh_path)) = doh_config {
         let engine = engine.clone();
-        let h = tokio::spawn(async move {
-            if let Err(err) =
-                kixdns::doh_server::run_doh(doh_addr, &cert_path, &key_path, engine, doh_path).await
-            {
-                error!(error = %err, "DoH server exited");
-            }
+        server_tasks.spawn(async move {
+            kixdns::doh_server::run_doh(doh_addr, &cert_path, &key_path, engine, doh_path)
+                .await
+                .with_context(|| format!("DoH server on {doh_addr} failed"))
         });
-        all_handles.push(h);
     }
 
-    // 等待所有任务 / Wait for all tasks
-    for h in all_handles {
-        let _ = h.await;
+    // 任一服务任务退出都意味着服务不完整：记录并以错误退出，交由服务管理器重启。
+    // Any server task exiting means the service is incomplete: log it and exit with
+    // an error so the service manager can restart the process.
+    if let Some(result) = server_tasks.join_next().await {
+        match result {
+            Ok(Ok(())) => {
+                error!("a server task exited unexpectedly; shutting down");
+                return Err(anyhow::anyhow!("a server task exited unexpectedly"));
+            }
+            Ok(Err(error)) => {
+                error!(error = %error, "a server task failed; shutting down");
+                return Err(error);
+            }
+            Err(join_error) => {
+                error!(error = %join_error, "a server task terminated abnormally");
+                return Err(anyhow::anyhow!(
+                    "a server task terminated abnormally: {join_error}"
+                ));
+            }
+        }
     }
 
     Ok(())
@@ -393,7 +405,7 @@ fn spawn_ipv4_udp_workers(
     bind_addr: SocketAddr,
     worker_count: usize,
     engine: Engine,
-    all_handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    server_tasks: &mut JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     let ipv4_addr: SocketAddr = if bind_addr.is_ipv4() {
         bind_addr
@@ -424,12 +436,11 @@ fn spawn_ipv4_udp_workers(
         let std_socket = create_reuseport_udp_socket(ipv4_addr)
             .with_context(|| format!("create ipv4 udp socket for worker {}", worker_id))?;
         let socket = Arc::new(UdpSocket::from_std(std_socket)?);
-        let handle = tokio::spawn(async move {
-            if let Err(err) = run_udp_worker(worker_id, socket, engine).await {
-                error!(worker_id, error = %err, "IPv4 udp worker exited");
-            }
+        server_tasks.spawn(async move {
+            run_udp_worker(worker_id, socket, engine)
+                .await
+                .with_context(|| format!("IPv4 UDP worker {worker_id} failed"))
         });
-        all_handles.push(handle);
     }
 
     Ok(())
@@ -441,7 +452,7 @@ fn spawn_ipv6_udp_workers(
     bind_addr: SocketAddr,
     worker_count: usize,
     engine: Engine,
-    all_handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    server_tasks: &mut JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     let ipv6_addr: SocketAddr = if bind_addr.is_ipv6() {
         bind_addr
@@ -463,12 +474,11 @@ fn spawn_ipv6_udp_workers(
         let std_socket = create_reuseport_udp_socket(ipv6_addr)
             .with_context(|| format!("create ipv6 udp socket for worker {}", worker_id))?;
         let socket = Arc::new(UdpSocket::from_std(std_socket)?);
-        let handle = tokio::spawn(async move {
-            if let Err(err) = run_udp_worker(worker_id, socket, engine).await {
-                error!(worker_id, error = %err, "IPv6 udp worker exited");
-            }
+        server_tasks.spawn(async move {
+            run_udp_worker(worker_id, socket, engine)
+                .await
+                .with_context(|| format!("IPv6 UDP worker {worker_id} failed"))
         });
-        all_handles.push(handle);
     }
 
     Ok(())
@@ -830,7 +840,7 @@ async fn run_udp_worker(
 
 async fn run_tcp(listener: TcpListener, engine: Engine) -> anyhow::Result<()> {
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = kixdns::socket_utils::accept_with_retry(&listener).await?;
         // RFC 1035 §4.2.2: DNS-over-TCP uses a 2-byte length prefix per message.
         // Disable Nagle's algorithm (TCP_NODELAY) to prevent the length-prefix write
         // and body write from being coalesced, which interacts badly with the peer's
@@ -958,79 +968,113 @@ async fn handle_tcp_conn(
             })) => {
                 // 缓存未命中：使用预解析数据避免重复解析
                 // Cache miss: use pre-parsed data to avoid re-parsing
-                match tokio::time::timeout(
-                    timeout_dur,
-                    engine.handle_packet_internal_with_pre_parsed(
-                        &packet_bytes,
-                        peer,
-                        false,
-                        PreParsedData::new(
-                            qname,
-                            qtype,
-                            qclass,
-                            tx_id,
-                            edns_present,
-                            pipeline_id,
-                            ecs_key,
+                // permit 仅在异步上游等待期间持有；耗尽时直接 SERVFAIL，不触达上游。
+                // The permit is held only across the async upstream wait; when none
+                // is available the query gets SERVFAIL without touching an upstream.
+                if let Some(_permit) = engine.permit_manager.try_acquire() {
+                    match tokio::time::timeout(
+                        timeout_dur,
+                        engine.handle_packet_internal_with_pre_parsed(
+                            &packet_bytes,
+                            peer,
+                            false,
+                            PreParsedData::new(
+                                qname,
+                                qtype,
+                                qclass,
+                                tx_id,
+                                edns_present,
+                                pipeline_id,
+                                ecs_key,
+                            ),
                         ),
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(error)) => {
-                        debug!(%error, "TCP request processing error, returning SERVFAIL");
-                        let Some(response) =
-                            engine_helpers::try_build_servfail_response_from_wire(&packet_bytes)
-                        else {
-                            return Ok(());
-                        };
-                        response
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(error)) => {
+                            debug!(%error, "TCP request processing error, returning SERVFAIL");
+                            let Some(response) =
+                                engine_helpers::try_build_servfail_response_from_wire(
+                                    &packet_bytes,
+                                )
+                            else {
+                                return Ok(());
+                            };
+                            response
+                        }
+                        Err(_) => {
+                            warn!(
+                                timeout_ms,
+                                upstream_timeout_ms = engine.get_upstream_timeout_ms(),
+                                "TCP request timeout after hedge and fallback exhausted"
+                            );
+                            let Some(response) =
+                                engine_helpers::try_build_servfail_response_from_wire(
+                                    &packet_bytes,
+                                )
+                            else {
+                                return Ok(());
+                            };
+                            response
+                        }
                     }
-                    Err(_) => {
-                        warn!(
-                            timeout_ms,
-                            upstream_timeout_ms = engine.get_upstream_timeout_ms(),
-                            "TCP request timeout after hedge and fallback exhausted"
-                        );
-                        let Some(response) =
-                            engine_helpers::try_build_servfail_response_from_wire(&packet_bytes)
-                        else {
-                            return Ok(());
-                        };
-                        response
-                    }
+                } else {
+                    let Some(response) =
+                        engine_helpers::try_build_servfail_response_from_wire(&packet_bytes)
+                    else {
+                        return Ok(());
+                    };
+                    response
                 }
             }
             Ok(None) => {
                 // 快速解析失败，回退到完整处理
                 // Fast parse failed, fallback to full processing
-                match tokio::time::timeout(timeout_dur, engine.handle_packet(&packet_bytes, peer))
+                // 同样只在异步上游等待期间持有 permit；耗尽时直接 SERVFAIL。
+                // The permit likewise covers only the async upstream wait.
+                if let Some(_permit) = engine.permit_manager.try_acquire() {
+                    match tokio::time::timeout(
+                        timeout_dur,
+                        engine.handle_packet(&packet_bytes, peer),
+                    )
                     .await
-                {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(error)) => {
-                        debug!(%error, "TCP request processing error, returning SERVFAIL");
-                        let Some(response) =
-                            engine_helpers::try_build_servfail_response_from_wire(&packet_bytes)
-                        else {
-                            return Ok(());
-                        };
-                        response
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(error)) => {
+                            debug!(%error, "TCP request processing error, returning SERVFAIL");
+                            let Some(response) =
+                                engine_helpers::try_build_servfail_response_from_wire(
+                                    &packet_bytes,
+                                )
+                            else {
+                                return Ok(());
+                            };
+                            response
+                        }
+                        Err(_) => {
+                            warn!(
+                                timeout_ms,
+                                upstream_timeout_ms = engine.get_upstream_timeout_ms(),
+                                "TCP request timeout"
+                            );
+                            let Some(response) =
+                                engine_helpers::try_build_servfail_response_from_wire(
+                                    &packet_bytes,
+                                )
+                            else {
+                                return Ok(());
+                            };
+                            response
+                        }
                     }
-                    Err(_) => {
-                        warn!(
-                            timeout_ms,
-                            upstream_timeout_ms = engine.get_upstream_timeout_ms(),
-                            "TCP request timeout"
-                        );
-                        let Some(response) =
-                            engine_helpers::try_build_servfail_response_from_wire(&packet_bytes)
-                        else {
-                            return Ok(());
-                        };
-                        response
-                    }
+                } else {
+                    let Some(response) =
+                        engine_helpers::try_build_servfail_response_from_wire(&packet_bytes)
+                    else {
+                        return Ok(());
+                    };
+                    response
                 }
             }
             Err(error) => {
@@ -1513,6 +1557,42 @@ mod tests {
         assert_eq!(response.metadata.id, 0xCAFE);
         assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
         assert_eq!(response.queries.len(), 1);
+
+        server_task.abort();
+        blackhole_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_permit_exhaustion_returns_servfail_without_waiting_for_upstream() {
+        // Keep a listener alive but never answer: without an admission gate the
+        // DoH upstream would hold this TCP query for the 2s request timeout.
+        let blackhole = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let blackhole_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = blackhole.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        let upstream = format!("https://{blackhole_addr}/dns-query");
+        let engine = Engine::new(doh_timeout_config(&upstream, 2_000), "test".to_string())
+            .expect("initialize engine");
+        engine.permit_manager.set_max_permits(0);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(listener_addr).await.unwrap();
+        let (server_stream, peer) = listener.accept().await.unwrap();
+        let server_task = tokio::spawn(handle_tcp_conn(server_stream, peer, engine));
+
+        let elapsed =
+            tokio::time::timeout(Duration::from_millis(500), time_one_tcp_query(&mut client))
+                .await
+                .expect("permit exhaustion must return before the upstream timeout");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "TCP query waited {elapsed:?} despite exhausted permits"
+        );
 
         server_task.abort();
         blackhole_task.abort();
